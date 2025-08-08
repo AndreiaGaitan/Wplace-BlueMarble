@@ -199,7 +199,7 @@ export default class TemplateManager {
   /** Draws all templates on the specified tile.
    * This method handles the rendering of template overlays on individual tiles.
    * @param {File} tileBlob - The pixels that are placed on a tile
-   * @param {[number, number]} tileCoords - The tile coordinates [x, y]
+   * @param {Array<number>} tileCoords - The tile coordinates [x, y]
    * @since 0.65.77
    */
   async drawTemplateOnTile(tileBlob, tileCoords) {
