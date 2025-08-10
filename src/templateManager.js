@@ -1,8 +1,9 @@
 import Template from "./Template";
-import { numberToEncoded } from "./utils";
+import { base64ToUint8, numberToEncoded } from "./utils";
 
 /** Manages the template system.
- * This class handles all external requests for modification to a Template.
+ * This class handles all external requests for template modification, creation, and analysis.
+ * It serves as the central coordinator between template instances and the user interface.
  * @since 0.55.8
  * @example
  * // JSON structure for a template
@@ -58,6 +59,7 @@ export default class TemplateManager {
     this.templateState = ''; // The state of the template ('blob', 'proccessing', 'template', etc.)
     this.templatesArray = []; // All Template instnaces currently loaded (Template)
     this.templatesJSON = null; // All templates currently loaded (JSON)
+    this.templatesShouldBeDrawn = true; // Should ALL templates be drawn to the canvas?
   }
 
   /** Retrieves the pixel art canvas.
@@ -134,30 +136,47 @@ export default class TemplateManager {
       file: blob,
       coords: coords
     });
-    template.chunked = await template.createTemplateTiles(this.tileSize); // Chunks the tiles
-    
+    //template.chunked = await template.createTemplateTiles(this.tileSize); // Chunks the tiles
+    const { templateTiles, templateTilesBuffers } = await template.createTemplateTiles(this.tileSize); // Chunks the tiles
+    template.chunked = templateTiles; // Stores the chunked tile bitmaps
+
     // Appends a child into the templates object
     // The child's name is the number of templates already in the list (sort order) plus the encoded player ID
     this.templatesJSON.templates[`${template.sortID} ${template.authorID}`] = {
       "name": template.displayName, // Display name of template
+      "coords": coords.join(', '), // The coords of the template
       "enabled": true,
-      "tiles": template.chunked
+      "tiles": templateTilesBuffers // Stores the chunked tile buffers
     };
 
     this.templatesArray = []; // Remove this to enable multiple templates (2/2)
     this.templatesArray.push(template); // Pushes the Template object instance to the Template Array
 
-    this.overlay.handleDisplayStatus(`Template created at ${coords.join(', ')}!`);
+    // ==================== PIXEL COUNT DISPLAY SYSTEM ====================
+    // Display pixel count statistics with internationalized number formatting
+    // This provides immediate feedback to users about template complexity and size
+    const pixelCountFormatted = new Intl.NumberFormat().format(template.pixelCount);
+    this.overlay.handleDisplayStatus(`Template created at ${coords.join(', ')}! Total pixels: ${pixelCountFormatted}`);
 
     console.log(Object.keys(this.templatesJSON.templates).length);
     console.log(this.templatesJSON);
     console.log(this.templatesArray);
+    console.log(JSON.stringify(this.templatesJSON));
+
+    await this.#storeTemplates();
   }
 
   /** Generates a {@link Template} class instance from the JSON object template
    */
   #loadTemplate() {
 
+  }
+
+  /** Stores the JSON object of the loaded templates into TamperMonkey (GreaseMonkey) storage.
+   * @since 0.72.7
+   */
+  async #storeTemplates() {
+    GM.setValue('bmTemplates', JSON.stringify(this.templatesJSON));
   }
 
   /** Deletes a template from the JSON object.
@@ -177,48 +196,86 @@ export default class TemplateManager {
 
   }
 
-  /** Draws all templates on that tile
+  /** Draws all templates on the specified tile.
+   * This method handles the rendering of template overlays on individual tiles.
    * @param {File} tileBlob - The pixels that are placed on a tile
-   * @param {[number, number]} tileCoords - The tile coordinates [x, y]
+   * @param {Array<number>} tileCoords - The tile coordinates [x, y]
    * @since 0.65.77
    */
   async drawTemplateOnTile(tileBlob, tileCoords) {
 
-    const drawSize = this.tileSize * this.drawMult; // Draw multiplier
+    // Returns early if no templates should be drawn
+    if (!this.templatesShouldBeDrawn) {return tileBlob;}
 
+    const drawSize = this.tileSize * this.drawMult; // Calculate draw multiplier for scaling
+
+    // Format tile coordinates with proper padding for consistent lookup
     tileCoords = tileCoords[0].toString().padStart(4, '0') + ',' + tileCoords[1].toString().padStart(4, '0');
 
-    console.log(`Looking for "${tileCoords}"`);
+    console.log(`Searching for templates in tile: "${tileCoords}"`);
 
     const templateArray = this.templatesArray; // Stores a copy for sorting
+    console.log(templateArray);
 
     // Sorts the array of Template class instances. 0 = first = lowest draw priority
-    templateArray.sort((a, b) => {
-      return a.sortID - b.sortID;
-    });
+    templateArray.sort((a, b) => {return a.sortID - b.sortID;});
 
     console.log(templateArray);
 
     // Retrieves the relavent template tile blobs
-    const templateBlobs = templateArray
+    const templatesToDraw = templateArray
       .map(template => {
         const matchingTiles = Object.keys(template.chunked).filter(tile =>
           tile.startsWith(tileCoords)
         );
 
-        if (matchingTiles.length === 0) {return null;} // Return nothing when nothing is found
+        if (matchingTiles.length === 0) {return null;} // Return null when nothing is found
 
         // Retrieves the blobs of the templates for this tile
-        const matchingTileBlobs = matchingTiles.map(tile => template.chunked[tile]);
+        const matchingTileBlobs = matchingTiles.map(tile => {
+
+          const coords = tile.split(','); // [x, y, x, y] Tile/pixel coordinates
+          
+          return {
+            bitmap: template.chunked[tile],
+            tileCoords: [coords[0], coords[1]],
+            pixelCoords: [coords[2], coords[3]]
+          }
+        });
 
         return matchingTileBlobs?.[0];
       })
     .filter(Boolean);
 
-    console.log(templateBlobs);
+    console.log(templatesToDraw);
 
-    if (templateBlobs.length > 0) {
-      this.overlay.handleDisplayStatus(`Displaying ${templateBlobs.length} template${templateBlobs.length == 1 ? '' : 's'}.`);
+    const templateCount = templatesToDraw?.length || 0; // Number of templates to draw on this tile
+    console.log(`templateCount = ${templateCount}`);
+
+    if (templateCount > 0) {
+      
+      // Calculate total pixel count for templates actively being displayed in this tile
+      const totalPixels = templateArray
+        .filter(template => {
+          // Filter templates to include only those with tiles matching current coordinates
+          // This ensures we count pixels only for templates actually being rendered
+          const matchingTiles = Object.keys(template.chunked).filter(tile =>
+            tile.startsWith(tileCoords)
+          );
+          return matchingTiles.length > 0;
+        })
+        .reduce((sum, template) => sum + (template.pixelCount || 0), 0);
+      
+      // Format pixel count with locale-appropriate thousands separators for better readability
+      // Examples: "1,234,567" (US), "1.234.567" (DE), "1 234 567" (FR)
+      const pixelCountFormatted = new Intl.NumberFormat().format(totalPixels);
+      
+      // Display status information about the templates being rendered
+      this.overlay.handleDisplayStatus(
+        `Displaying ${templateCount} template${templateCount == 1 ? '' : 's'}.\nTotal pixels: ${pixelCountFormatted}`
+      );
+    } else {
+      this.overlay.handleDisplayStatus(`Displaying ${templateCount} templates.`);
     }
     
     const tileBitmap = await createImageBitmap(tileBlob);
@@ -237,30 +294,100 @@ export default class TemplateManager {
     context.drawImage(tileBitmap, 0, 0, drawSize, drawSize);
 
     // For each template in this tile, draw them.
-    for (const templateBitmap of templateBlobs) {
-      console.log(`Template Blob is ${typeof templateBitmap}`);
-      console.log(templateBitmap);
-      context.drawImage(templateBitmap, 0, 0);
+    for (const template of templatesToDraw) {
+      console.log(`Template:`);
+      console.log(template);
+
+      // Draws the each template on the tile based on it's relative position
+      context.drawImage(template.bitmap, Number(template.pixelCoords[0]) * this.drawMult, Number(template.pixelCoords[1]) * this.drawMult);
     }
 
     return await canvas.convertToBlob({ type: 'image/png' });
   }
 
   /** Imports the JSON object, and appends it to any JSON object already loaded
+   * @param {string} json - The JSON string to parse
    */
-  importJSON() {
+  importJSON(json) {
 
+    console.log(`Importing JSON...`);
+    console.log(json);
+
+    // If the passed in JSON is a Blue Marble template object...
+    if (json?.whoami == 'BlueMarble') {
+      this.#parseBlueMarble(json); // ...parse the template object as Blue Marble
+    }
   }
 
   /** Parses the Blue Marble JSON object
+   * @param {string} json - The JSON string to parse
+   * @since 0.72.13
    */
-  #parseBlueMarble() {
+  async #parseBlueMarble(json) {
 
+    console.log(`Parsing BlueMarble...`);
+
+    const templates = json.templates;
+
+    console.log(`BlueMarble length: ${Object.keys(templates).length}`);
+
+    if (Object.keys(templates).length > 0) {
+
+      for (const template in templates) {
+
+        const templateKey = template;
+        const templateValue = templates[template];
+        console.log(templateKey);
+
+        if (templates.hasOwnProperty(template)) {
+
+          const templateKeyArray = templateKey.split(' '); // E.g., "0 $Z" -> ["0", "$Z"]
+          const sortID = Number(templateKeyArray?.[0]); // Sort ID of the template
+          const authorID = templateKeyArray?.[1] || '0'; // User ID of the person who exported the template
+          const displayName = templateValue.name || `Template ${sortID || ''}`; // Display name of the template
+          //const coords = templateValue?.coords?.split(',').map(Number); // "1,2,3,4" -> [1, 2, 3, 4]
+          const tilesbase64 = templateValue.tiles;
+          const templateTiles = {}; // Stores the template bitmap tiles for each tile.
+
+          for (const tile in tilesbase64) {
+            console.log(tile);
+            if (tilesbase64.hasOwnProperty(tile)) {
+              const encodedTemplateBase64 = tilesbase64[tile];
+              const templateUint8Array = base64ToUint8(encodedTemplateBase64); // Base 64 -> Uint8Array
+
+              const templateBlob = new Blob([templateUint8Array], { type: "image/png" }); // Uint8Array -> Blob
+              const templateBitmap = await createImageBitmap(templateBlob) // Blob -> Bitmap
+              templateTiles[tile] = templateBitmap;
+            }
+          }
+
+          // Creates a new Template class instance
+          const template = new Template({
+            displayName: displayName,
+            sortID: sortID || this.templatesArray?.length || 0,
+            authorID: authorID || '',
+            //coords: coords
+          });
+          template.chunked = templateTiles;
+          this.templatesArray.push(template);
+          console.log(this.templatesArray);
+          console.log(`^^^ This ^^^`);
+        }
+      }
+    }
   }
 
   /** Parses the OSU! Place JSON object
    */
   #parseOSU() {
 
+  }
+
+  /** Sets the `templatesShouldBeDrawn` boolean to a value.
+   * @param {boolean} value - The value to set the boolean to
+   * @since 0.73.7
+   */
+  setTemplatesShouldBeDrawn(value) {
+    this.templatesShouldBeDrawn = value;
   }
 }
